@@ -1,23 +1,28 @@
+mod elements;
 mod picture;
 mod placement;
 
 use bevy::app::ScheduleRunnerPlugin;
 use bevy::prelude::*;
-use bevy::window::ExitCondition;
+use bevy::window::{ExitCondition, PrimaryWindow};
 use bevy::winit::WinitPlugin;
 use bevy_3d_tiles::geodesy::world_from_ecef;
 use bevy_3d_tiles::{EcefOrigin, Tiles3dAttach, Tiles3dCamera, Tiles3dPlugin};
+use bevy_egui::input::EguiWantsInput;
 use bevy_panorbit_camera::{PanOrbitCamera, PanOrbitCameraPlugin};
 
+use elements::Click;
+use picture::Picture;
 use placement::{Sphere, ecef_to_geodetic, enclosing_sphere, model_sphere, without_query};
 
-const USAGE: &str = "usage: bevy-viewer [--picture FILE.png] TILESET_URL...";
+const USAGE: &str = "usage: bevy-viewer [--picture FILE.png [--click X,Y]] TILESET_URL...";
 const FIELD_OF_VIEW: f32 = std::f32::consts::FRAC_PI_4;
 const DISTANCE_IN_RADII: f32 = 1.7;
+const LONGEST_CLICK_MOVE: f32 = 4.0;
 
 struct Arguments {
     urls: Vec<String>,
-    picture: Option<String>,
+    picture: Option<Picture>,
 }
 
 #[derive(Resource)]
@@ -28,7 +33,9 @@ struct Scene {
 }
 
 #[derive(Component)]
-struct Model;
+struct Model {
+    url: String,
+}
 
 fn main() -> Result<AppExit, String> {
     let Arguments { urls, picture } = read_arguments(std::env::args().skip(1))?;
@@ -66,17 +73,18 @@ fn main() -> Result<AppExit, String> {
                 ..default()
             }))
             .add_plugins(PanOrbitCameraPlugin)
-            .add_systems(Startup, spawn_window_camera),
-        Some(path) => app
+            .add_systems(Startup, spawn_window_camera)
+            .add_systems(Update, click_in_window),
+        Some(picture) => app
             .add_plugins(plugins.disable::<WinitPlugin>().set(WindowPlugin {
                 primary_window: None,
                 exit_condition: ExitCondition::DontExit,
                 ..default()
             }))
             .add_plugins(ScheduleRunnerPlugin::default())
-            .add_plugins(picture::plugin(path)),
+            .add_plugins(picture::plugin(picture)),
     };
-    app.add_plugins(Tiles3dPlugin)
+    app.add_plugins((Tiles3dPlugin, elements::plugin))
         .insert_resource(ClearColor(Color::srgb(0.85, 0.89, 0.94)))
         .insert_resource(EcefOrigin {
             world_from_ecef: Some(world),
@@ -91,10 +99,12 @@ fn main() -> Result<AppExit, String> {
 
 fn read_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Arguments, String> {
     let mut urls = Vec::new();
-    let mut picture = None;
+    let mut path = None;
+    let mut click = None;
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
-            "--picture" => picture = Some(arguments.next().ok_or(USAGE)?),
+            "--picture" => path = Some(arguments.next().ok_or(USAGE)?),
+            "--click" => click = Some(arguments.next().and_then(pixel).ok_or(USAGE)?),
             option if option.starts_with('-') => return Err(USAGE.into()),
             _ => urls.push(argument),
         }
@@ -102,7 +112,17 @@ fn read_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Argumen
     if urls.is_empty() {
         return Err(USAGE.into());
     }
+    let picture = match (path, click) {
+        (Some(path), click) => Some(Picture { path, click }),
+        (None, None) => None,
+        (None, Some(_)) => return Err(USAGE.into()),
+    };
     Ok(Arguments { urls, picture })
+}
+
+fn pixel(text: String) -> Option<Vec2> {
+    let (x, y) = text.split_once(',')?;
+    Some(Vec2::new(x.parse().ok()?, y.parse().ok()?))
 }
 
 fn open_models(
@@ -112,13 +132,19 @@ fn open_models(
 ) {
     for url in &scene.urls {
         let anchor = commands
-            .spawn((Model, Transform::IDENTITY, Visibility::default()))
+            .spawn((
+                Model { url: url.clone() },
+                Transform::IDENTITY,
+                Visibility::default(),
+            ))
             .id();
         attach.write(Tiles3dAttach {
             anchor,
             url: url.clone(),
             label: without_query(url).into(),
             flat_normals: true,
+            // features without an element get this id
+            owner_id: Some(String::new()),
             ..default()
         });
     }
@@ -139,6 +165,25 @@ fn spawn_window_camera(mut commands: Commands, scene: Res<Scene>) {
             ..default()
         },
     ));
+}
+
+fn click_in_window(
+    mouse: Res<ButtonInput<MouseButton>>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    egui: Res<EguiWantsInput>,
+    mut pressed_at: Local<Option<Vec2>>,
+    mut clicks: MessageWriter<Click>,
+) {
+    let position = window.cursor_position();
+    if mouse.just_pressed(MouseButton::Left) {
+        *pressed_at = position.filter(|_| !egui.wants_any_pointer_input());
+    }
+    if mouse.just_released(MouseButton::Left)
+        && let (Some(pressed), Some(released)) = (pressed_at.take(), position)
+        && pressed.distance(released) < LONGEST_CLICK_MOVE
+    {
+        clicks.write(Click(released));
+    }
 }
 
 fn camera(sphere: &Sphere) -> impl Bundle {
@@ -171,10 +216,26 @@ mod tests {
 
     #[test]
     fn urls_and_the_picture_are_read_in_any_order() {
-        let arguments = read(&["http://a", "--picture", "b.png", "http://c"]).unwrap();
+        let arguments = read(&[
+            "http://a",
+            "--click",
+            "3,4.5",
+            "--picture",
+            "b.png",
+            "http://c",
+        ])
+        .unwrap();
         assert_eq!(arguments.urls, ["http://a", "http://c"]);
-        assert_eq!(arguments.picture.as_deref(), Some("b.png"));
-        for wrong in [&[][..], &["--picture"], &["--other", "http://a"]] {
+        let picture = arguments.picture.unwrap();
+        assert_eq!(picture.path, "b.png");
+        assert_eq!(picture.click, Some(Vec2::new(3.0, 4.5)));
+        for wrong in [
+            &[][..],
+            &["--picture"],
+            &["--other", "http://a"],
+            &["--click", "3,4", "http://a"],
+            &["--picture", "b.png", "--click", "3", "http://a"],
+        ] {
             assert!(read(wrong).is_err());
         }
     }

@@ -18,14 +18,16 @@ pub fn without_query(url: &str) -> &str {
     url.split('?').next().unwrap_or(url)
 }
 
-pub fn model_sphere(url: &str) -> Result<Sphere, String> {
-    // reqwest errors print the url, which has the key of the model
-    let failed = |error: reqwest::Error| format!("{}: {}", without_query(url), error.without_url());
-    let body = reqwest::blocking::get(url)
+pub fn fetch(url: &str) -> Result<String, String> {
+    reqwest::blocking::get(url)
         .and_then(|response| response.error_for_status())
         .and_then(|response| response.text())
-        .map_err(failed)?;
-    let tileset: Value = serde_json::from_str(&body)
+        // reqwest errors print the url, which has the key of the model
+        .map_err(|error| format!("{}: {}", without_query(url), error.without_url()))
+}
+
+pub fn model_sphere(url: &str) -> Result<Sphere, String> {
+    let tileset: Value = serde_json::from_str(&fetch(url)?)
         .map_err(|error| format!("{} is not a tileset: {error}", without_query(url)))?;
     root_sphere(&tileset["root"]).map_err(|error| format!("{}: {error}", without_query(url)))
 }
