@@ -1,0 +1,19 @@
+[package]
+name = "bevy-viewer"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/GeoLang/bevy-viewer"
+authors = ["GeoLang <tiletopia@proton.me>"]
+description = "Desktop viewer for 3D Tiles from tiletopia"
+publish = false
+
+[dependencies]
+bevy = { version = "0.20.1", default-features = false, features = ["3d_bevy_render", "bevy_winit", "default_app", "multi_threaded", "png", "tonemapping_luts", "wayland", "x11"] }
+bevy_3d_tiles = { git = "https://github.com/GeoLang/bevy_3d_tiles.git", branch = "geolang" }
+bevy_panorbit_camera = "0.36"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+serde_json = "1"
+
+[profile.dev.package."*"]
+opt-level = 2
