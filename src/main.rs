@@ -1,6 +1,8 @@
 mod elements;
 mod picture;
 mod placement;
+mod search;
+mod visibility;
 
 use bevy::app::ScheduleRunnerPlugin;
 use bevy::prelude::*;
@@ -11,11 +13,11 @@ use bevy_3d_tiles::{EcefOrigin, Tiles3dAttach, Tiles3dCamera, Tiles3dPlugin};
 use bevy_egui::input::EguiWantsInput;
 use bevy_panorbit_camera::{PanOrbitCamera, PanOrbitCameraPlugin};
 
-use elements::Click;
+use elements::Action;
 use picture::Picture;
 use placement::{Sphere, ecef_to_geodetic, enclosing_sphere, model_sphere, without_query};
 
-const USAGE: &str = "usage: bevy-viewer [--picture FILE.png [--click X,Y]] TILESET_URL...";
+const USAGE: &str = "usage: bevy-viewer [--picture FILE.png [--steps STEP;STEP...]] TILESET_URL...";
 const FIELD_OF_VIEW: f32 = std::f32::consts::FRAC_PI_4;
 const DISTANCE_IN_RADII: f32 = 1.7;
 const LONGEST_CLICK_MOVE: f32 = 4.0;
@@ -33,9 +35,7 @@ struct Scene {
 }
 
 #[derive(Component)]
-struct Model {
-    url: String,
-}
+struct Model;
 
 fn main() -> Result<AppExit, String> {
     let Arguments { urls, picture } = read_arguments(std::env::args().skip(1))?;
@@ -84,27 +84,32 @@ fn main() -> Result<AppExit, String> {
             .add_plugins(ScheduleRunnerPlugin::default())
             .add_plugins(picture::plugin(picture)),
     };
-    app.add_plugins((Tiles3dPlugin, elements::plugin))
-        .insert_resource(ClearColor(Color::srgb(0.85, 0.89, 0.94)))
-        .insert_resource(EcefOrigin {
-            world_from_ecef: Some(world),
-        })
-        .insert_resource(Scene {
-            urls,
-            sphere: enclosing_sphere(&placed),
-        })
-        .add_systems(Startup, open_models);
+    app.add_plugins((
+        Tiles3dPlugin,
+        elements::plugin,
+        search::plugin,
+        visibility::plugin,
+    ))
+    .insert_resource(ClearColor(Color::srgb(0.85, 0.89, 0.94)))
+    .insert_resource(EcefOrigin {
+        world_from_ecef: Some(world),
+    })
+    .insert_resource(Scene {
+        urls,
+        sphere: enclosing_sphere(&placed),
+    })
+    .add_systems(Startup, open_models);
     Ok(app.run())
 }
 
 fn read_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Arguments, String> {
     let mut urls = Vec::new();
     let mut path = None;
-    let mut click = None;
+    let mut steps = None;
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--picture" => path = Some(arguments.next().ok_or(USAGE)?),
-            "--click" => click = Some(arguments.next().and_then(pixel).ok_or(USAGE)?),
+            "--steps" => steps = Some(read_steps(&arguments.next().ok_or(USAGE)?)?),
             option if option.starts_with('-') => return Err(USAGE.into()),
             _ => urls.push(argument),
         }
@@ -112,17 +117,37 @@ fn read_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Argumen
     if urls.is_empty() {
         return Err(USAGE.into());
     }
-    let picture = match (path, click) {
-        (Some(path), click) => Some(Picture { path, click }),
+    let picture = match (path, steps) {
+        (Some(path), steps) => Some(Picture {
+            path,
+            steps: steps.unwrap_or_default(),
+        }),
         (None, None) => None,
         (None, Some(_)) => return Err(USAGE.into()),
     };
     Ok(Arguments { urls, picture })
 }
 
-fn pixel(text: String) -> Option<Vec2> {
-    let (x, y) = text.split_once(',')?;
-    Some(Vec2::new(x.parse().ok()?, y.parse().ok()?))
+fn read_steps(text: &str) -> Result<Vec<Action>, String> {
+    text.split(';')
+        .map(|step| read_step(step).ok_or_else(|| format!("{step} is not a step")))
+        .collect()
+}
+
+fn read_step(step: &str) -> Option<Action> {
+    let (name, value) = step.split_once(':').unwrap_or((step, ""));
+    match name {
+        "click" => {
+            let (x, y) = value.split_once(',')?;
+            Some(Action::Click(Vec2::new(x.parse().ok()?, y.parse().ok()?)))
+        }
+        "hide" => Some(Action::Hide),
+        "isolate" => Some(Action::Isolate),
+        "show-all" => Some(Action::ShowAll),
+        "search" => Some(Action::Search(value.to_string())),
+        "pick" => Some(Action::Pick(value.parse().ok()?)),
+        _ => None,
+    }
 }
 
 fn open_models(
@@ -130,21 +155,16 @@ fn open_models(
     scene: Res<Scene>,
     mut attach: MessageWriter<Tiles3dAttach>,
 ) {
-    for url in &scene.urls {
+    for (model, url) in scene.urls.iter().enumerate() {
         let anchor = commands
-            .spawn((
-                Model { url: url.clone() },
-                Transform::IDENTITY,
-                Visibility::default(),
-            ))
+            .spawn((Model, Transform::IDENTITY, Visibility::default()))
             .id();
         attach.write(Tiles3dAttach {
             anchor,
             url: url.clone(),
             label: without_query(url).into(),
             flat_normals: true,
-            // features without an element get this id
-            owner_id: Some(String::new()),
+            owner_id: Some(model.to_string()),
             ..default()
         });
     }
@@ -172,7 +192,7 @@ fn click_in_window(
     window: Single<&Window, With<PrimaryWindow>>,
     egui: Res<EguiWantsInput>,
     mut pressed_at: Local<Option<Vec2>>,
-    mut clicks: MessageWriter<Click>,
+    mut actions: MessageWriter<Action>,
 ) {
     let position = window.cursor_position();
     if mouse.just_pressed(MouseButton::Left) {
@@ -182,22 +202,26 @@ fn click_in_window(
         && let (Some(pressed), Some(released)) = (pressed_at.take(), position)
         && pressed.distance(released) < LONGEST_CLICK_MOVE
     {
-        clicks.write(Click(released));
+        actions.write(Action::Click(released));
     }
 }
 
-fn camera(sphere: &Sphere) -> impl Bundle {
+fn view_of(sphere: &Sphere) -> Transform {
     let focus = sphere.center.as_vec3();
     let distance = sphere.radius as f32 * DISTANCE_IN_RADII;
     let from_focus = Vec3::new(0.55, 0.5, 0.67).normalize() * distance;
+    Transform::from_translation(focus + from_focus).looking_at(focus, Vec3::Y)
+}
+
+fn camera(sphere: &Sphere) -> impl Bundle {
     (
         Camera3d::default(),
         Projection::Perspective(PerspectiveProjection {
             fov: FIELD_OF_VIEW,
-            far: distance * 100.0,
+            far: sphere.radius as f32 * DISTANCE_IN_RADII * 100.0,
             ..default()
         }),
-        Transform::from_translation(focus + from_focus).looking_at(focus, Vec3::Y),
+        view_of(sphere),
         AmbientLight {
             brightness: 400.0,
             ..default()
@@ -216,10 +240,11 @@ mod tests {
 
     #[test]
     fn urls_and_the_picture_are_read_in_any_order() {
+        let steps = "click:3,4.5;hide;search:a:b;pick:0";
         let arguments = read(&[
             "http://a",
-            "--click",
-            "3,4.5",
+            "--steps",
+            steps,
             "--picture",
             "b.png",
             "http://c",
@@ -228,13 +253,21 @@ mod tests {
         assert_eq!(arguments.urls, ["http://a", "http://c"]);
         let picture = arguments.picture.unwrap();
         assert_eq!(picture.path, "b.png");
-        assert_eq!(picture.click, Some(Vec2::new(3.0, 4.5)));
+        assert_eq!(
+            picture.steps,
+            [
+                Action::Click(Vec2::new(3.0, 4.5)),
+                Action::Hide,
+                Action::Search("a:b".into()),
+                Action::Pick(0),
+            ]
+        );
         for wrong in [
             &[][..],
             &["--picture"],
             &["--other", "http://a"],
-            &["--click", "3,4", "http://a"],
-            &["--picture", "b.png", "--click", "3", "http://a"],
+            &["--steps", "hide", "http://a"],
+            &["--picture", "b.png", "--steps", "click:3", "http://a"],
         ] {
             assert!(read(wrong).is_err());
         }

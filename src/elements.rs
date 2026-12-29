@@ -4,31 +4,50 @@ use bevy::asset::RenderAssetUsages;
 use bevy::mesh::PrimitiveTopology;
 use bevy::prelude::*;
 use bevy::tasks::{IoTaskPool, Task, block_on, poll_once};
-use bevy_3d_tiles::{
-    TileFeaturePick, TileFeatureResolver, TileGeometry, TilePickMesh, Tiles3dSets,
-};
+use bevy_3d_tiles::{TileFeaturePick, TileFeatureResolver, TilePickMesh, Tiles3dSet};
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
 use reqwest::Url;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
-use crate::Model;
+use crate::Scene;
 use crate::placement::{fetch, without_query};
 
 const HIGHLIGHT: Color = Color::srgb(1.0, 0.55, 0.0);
 const PANEL_WIDTH: f32 = 340.0;
 
-#[derive(Message)]
-pub struct Click(pub Vec2);
+#[derive(Message, Clone, Debug, PartialEq)]
+pub enum Action {
+    Click(Vec2),
+    Hide,
+    Isolate,
+    ShowAll,
+    Search(String),
+    Pick(usize),
+}
 
-#[derive(Clone, Debug)]
-struct Element {
-    set_id: u64,
-    id: String,
-    clicked_point: Vec3,
+#[derive(Clone, Debug, PartialEq)]
+pub struct Element {
+    pub model: usize,
+    pub id: String,
+}
+
+impl Element {
+    pub fn owner(&self) -> String {
+        format!("{}/{}", self.model, self.id)
+    }
+
+    pub fn from_owner(owner: &str) -> Option<Self> {
+        let (model, id) = owner.split_once('/')?;
+        Some(Self {
+            model: model.parse().ok()?,
+            id: id.to_string(),
+        })
+    }
 }
 
 #[derive(Resource, Default)]
-struct Selected(Option<Element>);
+pub struct Selected(pub Option<Element>);
 
 #[derive(Resource, Default)]
 pub enum Details {
@@ -83,13 +102,21 @@ struct HighlightMaterial(Handle<StandardMaterial>);
 pub fn plugin(app: &mut App) {
     app.add_plugins(EguiPlugin::default())
         .insert_resource(TileFeatureResolver(Some(std::sync::Arc::new(
-            |_: &str, ids: &[&str]| ids.iter().map(|id| id.to_string()).collect(),
+            |model: &str, ids: &[&str]| ids.iter().map(|id| format!("{model}/{id}")).collect(),
         ))))
         .init_resource::<Selected>()
         .init_resource::<Details>()
-        .add_message::<Click>()
+        .add_message::<Action>()
         .add_systems(Startup, add_highlight_material)
-        .add_systems(Update, (select, highlight, receive_details).chain())
+        .add_systems(
+            Update,
+            (
+                select.before(Tiles3dSet::Receive),
+                (load_details, receive_details, highlight)
+                    .chain()
+                    .after(Tiles3dSet::Drive),
+            ),
+        )
         .add_systems(EguiPrimaryContextPass, show_panel);
 }
 
@@ -104,64 +131,53 @@ fn add_highlight_material(mut commands: Commands, mut materials: ResMut<Assets<S
 }
 
 fn select(
-    mut clicks: MessageReader<Click>,
+    mut actions: MessageReader<Action>,
     camera: Single<(&Camera, &GlobalTransform)>,
     tiles: Query<(
         &TilePickMesh,
         Option<&TileFeaturePick>,
-        &TileGeometry,
         &GlobalTransform,
         &ViewVisibility,
     )>,
-    models: Query<(Entity, &Model)>,
-    sets: Res<Tiles3dSets>,
     mut selected: ResMut<Selected>,
-    mut details: ResMut<Details>,
 ) {
-    let Some(Click(position)) = clicks.read().last() else {
+    let clicks = actions.read().filter_map(|action| match action {
+        Action::Click(position) => Some(*position),
+        _ => None,
+    });
+    let Some(position) = clicks.last() else {
         return;
     };
     let (camera, camera_transform) = *camera;
-    let Ok(ray) = camera.viewport_to_world(camera_transform, *position) else {
+    let Ok(ray) = camera.viewport_to_world(camera_transform, position) else {
         return;
     };
     let nearest = tiles
         .iter()
         .filter(|(.., visible)| visible.get())
-        .filter_map(|(mesh, features, tile, transform, _)| {
+        .filter_map(|(mesh, features, transform, _)| {
             let to_tile = transform.affine().inverse();
             let (distance, triangle) = mesh.raycast(
                 to_tile.transform_point3(ray.origin),
                 to_tile.transform_vector3(*ray.direction),
             )?;
-            Some((distance, triangle, features, tile.set_id))
+            Some((distance, triangle, features))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0));
-    selected.0 = nearest.and_then(|(distance, triangle, features, set_id)| {
+    selected.0 = nearest.and_then(|(distance, triangle, features)| {
         let features = features?;
         let feature = features.feature_of_triangle[triangle] as usize;
-        let id = features.owner_of_feature[feature].clone();
-        (!id.is_empty()).then(|| Element {
-            set_id,
-            id,
-            clicked_point: ray.origin + *ray.direction * distance,
-        })
+        let element = Element::from_owner(&features.owner_of_feature[feature])?;
+        println!(
+            "clicked {} at {:?}",
+            element.id,
+            ray.origin + *ray.direction * distance
+        );
+        Some(element)
     });
-    *details = match &selected.0 {
-        None => Details::Nothing,
-        Some(element) => {
-            let (_, model) = models
-                .iter()
-                .find(|(anchor, _)| sets.set_id_for_anchor(*anchor) == Some(element.set_id))
-                .expect("a drawn tile belongs to a model");
-            let (url, id) = (model.url.clone(), element.id.clone());
-            println!("clicked {} at {:?}", element.id, element.clicked_point);
-            Details::Loading(IoTaskPool::get().spawn(async move { read_details(&url, &id) }))
-        }
-    };
 }
 
-fn element_url(tileset_url: &str, element_id: &str) -> Result<Url, String> {
+pub fn elements_url(tileset_url: &str, last_segment: &str) -> Result<Url, String> {
     let mut url = Url::parse(tileset_url).map_err(|error| error.to_string())?;
     let mut segments = url.path_segments().into_iter().flatten();
     let asset = segments
@@ -178,14 +194,28 @@ fn element_url(tileset_url: &str, element_id: &str) -> Result<Url, String> {
     url.path_segments_mut()
         .map_err(|()| "the tileset url has no path")?
         .clear()
-        .extend(["v1", "assets", &asset, "elements", element_id]);
+        .extend(["v1", "assets", &asset, "elements", last_segment]);
     Ok(url)
 }
 
-fn read_details(tileset_url: &str, element_id: &str) -> Result<ElementDetails, String> {
-    let url = element_url(tileset_url, element_id)?;
+pub fn read_json<T: DeserializeOwned>(url: &Url) -> Result<T, String> {
     serde_json::from_str(&fetch(url.as_str())?)
-        .map_err(|error| format!("{} is not an element: {error}", url.path()))
+        .map_err(|error| format!("{} has an unknown answer: {error}", url.path()))
+}
+
+fn load_details(selected: Res<Selected>, scene: Res<Scene>, mut details: ResMut<Details>) {
+    if !selected.is_changed() {
+        return;
+    }
+    *details = match &selected.0 {
+        None => Details::Nothing,
+        Some(element) => {
+            let (url, id) = (scene.urls[element.model].clone(), element.id.clone());
+            Details::Loading(
+                IoTaskPool::get().spawn(async move { read_json(&elements_url(&url, &id)?) }),
+            )
+        }
+    };
 }
 
 fn receive_details(mut details: ResMut<Details>) {
@@ -206,7 +236,7 @@ fn highlight(
     material: Res<HighlightMaterial>,
     mut meshes: ResMut<Assets<Mesh>>,
     old: Query<Entity, With<Highlight>>,
-    tiles: Query<(Entity, Ref<TileFeaturePick>, &TilePickMesh, &TileGeometry)>,
+    tiles: Query<(Entity, Ref<TileFeaturePick>, &TilePickMesh)>,
 ) {
     if selected.is_changed() {
         for entity in &old {
@@ -216,12 +246,12 @@ fn highlight(
     let Some(element) = &selected.0 else {
         return;
     };
-    for (tile, features, pick_mesh, geometry) in &tiles {
-        let is_new = selected.is_changed() || features.is_added();
-        if !is_new || geometry.set_id != element.set_id {
+    let owner = element.owner();
+    for (tile, features, pick_mesh) in &tiles {
+        if !selected.is_changed() && !features.is_added() {
             continue;
         }
-        let Some(mesh) = element_mesh(&features, pick_mesh, &element.id) else {
+        let Some(mesh) = element_mesh(&features, pick_mesh, &owner) else {
             continue;
         };
         commands.spawn((
@@ -233,15 +263,11 @@ fn highlight(
     }
 }
 
-fn element_mesh(
-    features: &TileFeaturePick,
-    pick_mesh: &TilePickMesh,
-    element_id: &str,
-) -> Option<Mesh> {
+fn element_mesh(features: &TileFeaturePick, pick_mesh: &TilePickMesh, owner: &str) -> Option<Mesh> {
     let feature = features
         .owner_of_feature
         .iter()
-        .position(|owner| owner == element_id)? as u32;
+        .position(|candidate| candidate == owner)? as u32;
     let mut corners = Vec::new();
     pick_mesh.for_each_visible_triangle(|triangle, vertices| {
         if features.feature_of_triangle[triangle] == feature {
@@ -258,7 +284,11 @@ fn element_mesh(
     })
 }
 
-fn show_panel(mut contexts: EguiContexts, details: Res<Details>) -> Result {
+fn show_panel(
+    mut contexts: EguiContexts,
+    details: Res<Details>,
+    mut actions: MessageWriter<Action>,
+) -> Result {
     if matches!(*details, Details::Nothing) {
         return Ok(());
     }
@@ -275,6 +305,14 @@ fn show_panel(mut contexts: EguiContexts, details: Res<Details>) -> Result {
                 ui.label(error);
             }
             Details::Ready(element) => {
+                ui.horizontal(|ui| {
+                    if ui.button("Hide").clicked() {
+                        actions.write(Action::Hide);
+                    }
+                    if ui.button("Isolate").clicked() {
+                        actions.write(Action::Isolate);
+                    }
+                });
                 egui::Grid::new("rows")
                     .num_columns(2)
                     .max_col_width(PANEL_WIDTH / 2.0)
@@ -310,7 +348,7 @@ mod tests {
 
     #[test]
     fn the_element_url_keeps_the_key_and_encodes_the_id() {
-        let url = element_url(
+        let url = elements_url(
             "http://h:3/api/v1/assets/7/tileset.json?tile_key=k",
             "0a$/?B",
         );
@@ -318,7 +356,7 @@ mod tests {
             url.unwrap().as_str(),
             "http://h:3/v1/assets/7/elements/0a$%2F%3FB?tile_key=k"
         );
-        assert!(element_url("http://h/other/tileset.json", "0aB").is_err());
+        assert!(elements_url("http://h/other/tileset.json", "0aB").is_err());
     }
 
     #[test]
@@ -353,11 +391,11 @@ mod tests {
         );
         let features = TileFeaturePick {
             feature_of_triangle,
-            owner_of_feature: ["slab".to_string(), "wall".to_string()].into(),
+            owner_of_feature: ["0/slab".to_string(), "0/wall".to_string()].into(),
         };
         let vertices = |id| element_mesh(&features, &mesh, id).map(|mesh| mesh.count_vertices());
-        assert_eq!(vertices("slab"), Some(3));
-        assert_eq!(vertices("wall"), Some(6));
-        assert_eq!(vertices("door"), None);
+        assert_eq!(vertices("0/slab"), Some(3));
+        assert_eq!(vertices("0/wall"), Some(6));
+        assert_eq!(vertices("0/door"), None);
     }
 }
