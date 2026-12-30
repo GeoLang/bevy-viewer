@@ -2,7 +2,9 @@
 all-features = true
 
 [advisories]
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained, and comes only through winit's sctk-adwaita" },
+]
 
 [licenses]
 allow = [
